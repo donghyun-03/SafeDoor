@@ -312,9 +312,9 @@ static void presence_set(SensorSystem *s, bool active,
         s->knock_active = false;
         s->knock_quiet_since_ns = 0;
         snprintf(detail, sizeof(detail),
-                 "Person remained within %.1f cm for at least %.0f seconds; ultrasonic off, motion/button/camera on",
+                 "Person remained within %.1f cm for at least %.1f seconds; ultrasonic off, motion/button/camera on",
                  distance_cm, ULTRASONIC_DWELL_NS / 1e9);
-        printf("\n[감시 시작] %.1f cm에서 %.0f초 유지 -> 초음파 끔 / 문고리·두드림·버튼·카메라 켬\n",
+        printf("\n[감시 시작] %.1f cm에서 %.1f초 유지 -> 초음파 끔 / 문고리·두드림·버튼·카메라 켬\n",
                distance_cm, ULTRASONIC_DWELL_NS / 1e9);
         fflush(stdout);
         emit_event(callback, user_data, EVENT_PRESENCE_ON,
@@ -386,7 +386,7 @@ static void handle_distance(SensorSystem *s, double distance_cm,
         if (s->presence_candidate_since_ns == 0) {
             s->presence_candidate_since_ns = event_time_ns;
             if (!s->presence_active) {
-                printf("[초음파] 감지 (%.1f cm) - %.0f초 유지되면 접근 확정\n",
+                printf("[초음파] 감지 (%.1f cm) - %.1f초 유지되면 접근 확정\n",
                        distance_cm, ULTRASONIC_DWELL_NS / 1e9);
                 fflush(stdout);
                 ultrasonic_progress_sec = 0;
@@ -396,7 +396,7 @@ static void handle_distance(SensorSystem *s, double distance_cm,
         if (!s->presence_active && event_time_ns >= s->presence_candidate_since_ns) {
             int held = (int)((event_time_ns - s->presence_candidate_since_ns) / 1000000000ULL);
             if (held > ultrasonic_progress_sec && event_time_ns - s->presence_candidate_since_ns < ULTRASONIC_DWELL_NS) {
-                printf("[초음파] 감지 유지 %d/%.0f초 (%.1f cm)\n", held, ULTRASONIC_DWELL_NS / 1e9, distance_cm);
+                printf("[초음파] 감지 유지 %d/%.1f초 (%.1f cm)\n", held, ULTRASONIC_DWELL_NS / 1e9, distance_cm);
                 fflush(stdout);
                 ultrasonic_progress_sec = held;
             }
@@ -731,7 +731,7 @@ int sensor_system_init(SensorSystem **out_system)
            GPIO_HCSR04_TRIG, GPIO_HCSR04_ECHO);
     printf("[센서] 문고리 %s / 두드림 %s / 초음파 OK / 버튼 OK\n",
            s->handle_ok ? "OK" : "꺼짐", s->door_ok ? "OK" : "꺼짐");
-    printf("[대기] 초음파만 켜짐 (%.0fcm 안에 %.0f초 있으면 감시 시작)\n", ULTRASONIC_NEAR_CM, ULTRASONIC_DWELL_NS / 1e9);
+    printf("[대기] 초음파만 켜짐 (%.0fcm 안에 %.1f초 있으면 감시 시작)\n", ULTRASONIC_NEAR_CM, ULTRASONIC_DWELL_NS / 1e9);
     *out_system = s;
     return 0;
 

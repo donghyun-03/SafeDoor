@@ -51,6 +51,7 @@ for _d in reversed(SEARCH_DIRS):
     sys.path.insert(0, _d)
 import SafedoorVision as sv  # noqa: E402  (기존 파일 그대로 사용)
 from live_stream import LiveStream  # noqa: E402  (휴대폰 실시간 보기)
+from danger_video import DangerVideo  # noqa: E402  (위험물 영상 -> 텔레그램)
 from SafedoorVision import State  # noqa: E402
 
 # ───────────── 설정값 ─────────────
@@ -64,7 +65,8 @@ IDENTITY_TTL = 5.0        # 확인된 신원을 기억하는 시간(초)
 FACE_TRY_S = 5.0          # 사람은 있는데 이 시간 동안 얼굴 판정이 안 되면 '미확인 인물'
 CROP_MARGIN = 0.15        # 사람 박스를 위아래좌우로 늘리는 비율
 sv.DANGER.setdefault("cutter", "커터칼")   # 파인튜닝 모델의 커터칼 클래스 (SafedoorVision.py는 수정하지 않음)
-DANGER_CONF = 0.10       # 기본(COCO) 모델의 식칼·야구방망이 신뢰도 기준 (0.2에서도 거의 안 잡혀서 낮춤, 6프레임 중 3번 규칙으로 오탐 거름)
+sv.DANGER.pop("baseball bat", None)       # 야구방망이: 오탐이 많아서 위험물 목록에서 뺌
+DANGER_CONF = 0.10       # 기본(COCO) 모델의 식칼 신뢰도 기준 (0.2에서도 거의 안 잡혀서 낮춤, 6프레임 중 3번 규칙으로 오탐 거름)
 DANGER_MODEL = os.path.join("pi_deploy", "best_ncnn_model")  # 파인튜닝 위험물 모델 (cutter, scissors)
 DANGER_MODEL_CONF = 0.75  # 파인튜닝 모델(커터칼·가위) 신뢰도 기준 (0.5~0.65는 맨손·흐린 화면을 커터칼로 오탐)
 DANGER_MODEL_IMGSZ = 320  # 파인튜닝 모델 입력 크기 (pi_deploy/README.txt)
@@ -76,7 +78,7 @@ KNOWN_CONFIRM_S = 3.0     # 미확인 -> 등록자로 바꿀 때 전원 확인�
 NOTICE_DIR = os.path.join(sv.BASE_DIR, "notice")   # 등록자 + 위험물 안내 사진 (보관)
 ALERT_PORT = 5006         # SafeDoor_project P4로 경고/안내 전달 (UDP, 텔레그램 + 스피커)
 ALERT_SPEECH = "경고합니다. 지금 녹화 중이며, 집주인에게 알림을 보냈습니다."   # 경보 때 스피커 문장
-NO_PERSON_END_S = 10.0    # 감시 모드: 카메라에 사람이 이 시간 동안 안 보이면 방문 종료 (등록자·미확인·처음부터 없음 모두)
+NO_PERSON_END_S = 3.0     # (데모용 3초, 원래 10초) 감시 모드: 카메라에 사람이 이 시간 동안 안 보이면 방문 종료 (등록자·미확인·처음부터 없음 모두)
 SENSOR_CONTROL_PORT = 5007  # SafeDoor_project P2: 방문 종료를 알리면 센서 끄고 초음파 다시 켬
 VERBOSE = os.environ.get("SAFEDOOR_VERBOSE", "0") not in ("", "0")   # 개발용 로그
 CAMERA_OFF_S = 3.0        # 대기 상태가 이 시간 이어지면 카메라 끔 (판단할 때만 켬)
@@ -86,9 +88,23 @@ CAMERA_OFF_S = 3.0        # 대기 상태가 이 시간 이어지면 카메라 �
 _alert_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
 
+PERF_LOG = os.path.expanduser("~/safedoor/perf.log")   # 성능 측정 기록 (JSON 한 줄씩, 시각은 epoch 초)
+
+
+def perf(ev, **fields):
+    """측정용 기록: 접근·첫 프레임·알림·FPS 시각을 ms 단위로 남김 (판단 로직에는 영향 없음)."""
+    try:
+        os.makedirs(os.path.dirname(PERF_LOG), exist_ok=True)
+        with open(PERF_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"t": round(time.time(), 3), "ev": ev, **fields}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def notify(text, image_path=None, kind="notice", speech=""):
     """터미널 출력 + P4로 전송. 사진은 저장이 끝난 뒤(evidence/notice 폴더, 삭제 안 함) 경로만 넘김."""
     print(f"[알림] {text}" + (f"  (사진: {image_path})" if image_path else ""))
+    perf("notify", title=text.split("\n")[0], kind=kind, photo=bool(image_path))
     msg = {"kind": kind, "text": text, "speech": speech,
            "photo": os.path.abspath(image_path) if image_path else ""}
     try:
@@ -101,7 +117,7 @@ sv.notify = notify   # SafedoorVision.py 안의 notify 호출도 이 함수로 �
 
 
 # ───────────── YOLO: 위험물만 낮은 기준으로 ─────────────
-KEEP_CLASSES = {"person"} | set(sv.DANGER)   # person, knife, scissors, baseball bat, cutter
+KEEP_CLASSES = {"person"} | set(sv.DANGER)   # person, knife, scissors, cutter (야구방망이 제외)
 BOTH_MODELS = {"scissors"}   # 파인튜닝 모델이 약해서 기본(COCO) 모델 결과도 같이 씀 (기준 DANGER_CONF)
 
 class CamDetector(sv.Detector):
@@ -353,6 +369,16 @@ class SafeDoorCam(sv.SafeDoor):
             return 0
         return sum(1 for f in os.listdir(self.visit_dir) if f.endswith(".jpg"))
 
+    def video_text(self, leaving=False):
+        """🎥 위험물 영상 누적 (DangerVideo가 연결돼 있을 때만)."""
+        v = self.video.summary() if getattr(self, "video", None) else None
+        if not v:
+            return None
+        if leaving:
+            return (f"🎥 위험물 영상 {v['count']}개 전송 ({v['kinds']}, "
+                    f"{fmt_clock(v['start'])}부터) · video/{v['folder']}")
+        return f"🎥 위험물 영상 {v['count']}개 전송" + (" · 계속 녹화 중" if v["recording"] else "")
+
     def quiet(self):
         """등록자가 이번 방문에 확인됐으면 미확인 관련 알림(👤 🚨 🔔 ℹ️)은 방문당 1번만.
         (얼굴이 가려져 등록자가 미확인으로 바뀌어도 알림이 계속 오지 않게)"""
@@ -419,6 +445,9 @@ class SafeDoorCam(sv.SafeDoor):
         total = counts_text(self.ev_total)
         if total:
             lines.append(f"📊 누적: {total}")
+        vt = self.video_text()
+        if vt:
+            lines.append(vt)
         if self.quiet():
             print("[알림] 등록자 포함 방문 -> 🔔 추가 알림 생략")
         else:
@@ -435,6 +464,9 @@ class SafeDoorCam(sv.SafeDoor):
             lines.append(f"📊 누적: {total}")
         if self.danger_alarm:
             lines.append("⚠️ 위험물: " + ", ".join(sv.DANGER[k] for k in sorted(self.danger_alarm)))
+        vt = self.video_text(leaving=True)
+        if vt:
+            lines.append(vt)
         lines.append(f"📁 증거 사진 {self.photo_count()}장 보관 ({os.path.basename(self.visit_dir)})")
         notify("\n".join(lines))
 
@@ -510,6 +542,7 @@ class SafeDoorCam(sv.SafeDoor):
     def step_vision(self, now, frame, dets, annotate, faces=()):
         if self.cam_start is None:
             self.cam_start = now
+            perf("first_frame", approach=round(self.approach_at or now, 3))
         names = [d[0] for d in dets]
         boxes = [d[2] for d in dets if d[0] == "person"]
         person_ok = self.v_person.push(bool(boxes))
@@ -655,8 +688,11 @@ def main():
     door = SafeDoorCam(args.always_near)
     print("[카메라] 준비 완료 (감시 시작 때 켜짐)")
     live = LiveStream(notify)   # 텔레그램 /live -> 휴대폰 실시간 보기 (live_stream.py)
+    video = DangerVideo(notify, sv.DANGER)   # 위험물 확정 -> 5초 영상 연속 전송 (danger_video.py)
+    door.video = video                       # 🔔 추가 알림 / ✅ 떠남 요약에 영상 개수 포함
 
     cam, idle_since = None, time.time()
+    perf_t0, perf_n = time.time(), 0
     visit_beat = 0.0
     idle_view = None
     prev, last, fps = door.state, time.time(), 0.0
@@ -732,6 +768,10 @@ def main():
             if door.state != State.IDLE:
                 door.step_vision(now, frame, dets, lambda: img)
             sv.draw_faces(img, door.faces)
+            # 위험물 영상: 미확인 인물 방문만 (등록자가 확인된 방문이면 안 보냄)
+            video.update(now, img, door.state != State.IDLE, door.danger_seen,
+                         {d[0] for d in dets if d[0] in sv.DANGER},
+                         allowed=door.mode == "unknown" and not door.known)
             if live.active(now):
                 live.push(img, now)       # 판단 중이면 YOLO 박스가 그려진 화면
 
@@ -739,6 +779,13 @@ def main():
             cur = 1.0 / max(t - last, 1e-6)
             fps = cur if fps == 0 else fps * 0.9 + cur * 0.1
             last = t
+            if door.state != State.IDLE:          # 측정: 판단 중 5초마다 실제 FPS
+                perf_n += 1
+                if t - perf_t0 >= 5.0:
+                    perf("fps", fps=round(perf_n / (t - perf_t0), 2), frames=perf_n)
+                    perf_t0, perf_n = t, 0
+            else:
+                perf_t0, perf_n = t, 0
 
             if show:
                 view = sv.draw_overlay(img.copy(), door, fps, now)
@@ -752,6 +799,7 @@ def main():
         pass
     finally:
         live.close()
+        video.close()
         if cam is not None:
             close_camera(cam)
         cv2.destroyAllWindows()

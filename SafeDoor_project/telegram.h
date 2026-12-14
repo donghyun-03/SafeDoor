@@ -23,6 +23,8 @@ int telegram_client_notify_event(TelegramClient *client,
 int telegram_client_send_text(TelegramClient *client, const char *text);
 int telegram_client_send_photo(TelegramClient *client, const char *photo_path,
                                const char *caption);
+int telegram_client_send_video(TelegramClient *client, const char *video_path,
+                               const char *caption);
 
 /* Stops receiver thread and releases libcurl resources. */
 void telegram_client_shutdown(TelegramClient *client);

@@ -22,7 +22,7 @@
 #define ULTRASONIC_ECHO_TIMEOUT_NS     40000000ULL
 #define ULTRASONIC_NEAR_CM             50.0 /* 접근 거리 (책상·바닥 반사로 80~90 cm가 잡혀서 100 -> 50) */
 #define ULTRASONIC_CLEAR_CM            60.0 /* hysteresis to avoid boundary chatter */
-#define ULTRASONIC_DWELL_NS            3000000000ULL /* 3 s within 1 m -> 감시 모드 (초음파 OFF, 나머지 ON) */
+#define ULTRASONIC_DWELL_NS            1500000000ULL /* 1.5 s within 50 cm -> 감시 모드 (초음파 OFF, 나머지 ON) */
 #define ULTRASONIC_GRACE_NS            1000000000ULL /* missed/far readings up to 1 s keep the 3-s count */
 
 /* 감시 모드 종료: the camera (safedoor_camera.py) ends the visit after 10 s without a person

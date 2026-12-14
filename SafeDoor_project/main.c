@@ -96,9 +96,9 @@ int main(void)
 
     printf("\n================ SafeDoor ================\n");
     printf(" [대기]  초음파만 켜짐\n");
-    printf("   -> %.0fcm 안에 %.0f초 있으면\n", ULTRASONIC_NEAR_CM, ULTRASONIC_DWELL_NS / 1e9);
+    printf("   -> %.0fcm 안에 %.1f초 있으면\n", ULTRASONIC_NEAR_CM, ULTRASONIC_DWELL_NS / 1e9);
     printf(" [감시]  초음파 끔 / 문고리·두드림·버튼·카메라 켬\n");
-    printf("   -> 카메라에 사람이 10초 안 보이면\n");
+    printf("   -> 카메라에 사람이 3초 안 보이면\n");
     printf(" [대기]  로 돌아감\n");
     printf(" 자세한 개발용 로그: SAFEDOOR_VERBOSE=1 ./safedoor\n");
     printf("==========================================\n\n");

@@ -11,7 +11,7 @@ TEXT="$1"
 DIR=$(cd "$(dirname "$0")" && pwd)
 PY="${SAFEDOOR_PYTHON:-$DIR/../venv_py/bin/python}"
 VOICE="${SAFEDOOR_TTS_VOICE:-ko-KR-InJoonNeural}"
-VOLUME="${SAFEDOOR_TTS_VOLUME:-30}"   # 음성 크기 0~100 (스피커 전체 볼륨과 별개)
+VOLUME="${SAFEDOOR_TTS_VOLUME:-39}"   # 음성 크기 0~100 (스피커 전체 볼륨과 별개)
 
 if [ -x "$PY" ] && "$PY" -c "import edge_tts" 2>/dev/null && command -v ffplay >/dev/null; then
     TMP=$(mktemp /tmp/safedoor_tts.XXXXXX.mp3)

@@ -13,6 +13,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <json-c/json.h>
 #include <unistd.h>
 
 #define JOB_QUEUE_SIZE 16
@@ -103,6 +104,35 @@ static void queue_stop(JobQueue *q)
     pthread_mutex_unlock(&q->mutex);
 }
 
+/* 측정용: 텔레그램 전송이 끝난 시각을 ~/safedoor/perf.log에 남김 (safedoor_camera.py의 notify 기록과 짝) */
+static void perf_sent(const AlertJob *job, int ok, int is_video, double start)
+{
+    struct timespec ts;
+    char path[512], title[160];
+    const char *home = getenv("HOME");
+    if (!home || clock_gettime(CLOCK_REALTIME, &ts) < 0)
+        return;
+    snprintf(path, sizeof(path), "%s/safedoor/perf.log", home);
+    size_t n = strcspn(job->text, "\n");
+    if (n >= sizeof(title))
+        n = sizeof(title) - 1;
+    memcpy(title, job->text, n);
+    title[n] = '\0';
+    json_object *o = json_object_new_object();
+    json_object_object_add(o, "t", json_object_new_double((double)ts.tv_sec + ts.tv_nsec / 1e9));
+    json_object_object_add(o, "ev", json_object_new_string("sent"));
+    json_object_object_add(o, "title", json_object_new_string(title));
+    json_object_object_add(o, "media", json_object_new_string(!job->photo[0] ? "text" : is_video ? "video" : "photo"));
+    json_object_object_add(o, "ok", json_object_new_boolean(ok));
+    json_object_object_add(o, "send_s", json_object_new_double((double)ts.tv_sec + ts.tv_nsec / 1e9 - start));
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fprintf(f, "%s\n", json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_NOSLASHESCAPE));
+        fclose(f);
+    }
+    json_object_put(o);
+}
+
 /* ───────────── Thread A: 알림/증거 (휴대폰) ───────────── */
 static void *notify_thread_main(void *argument)
 {
@@ -113,13 +143,20 @@ static void *notify_thread_main(void *argument)
     fflush(stdout);
     while (queue_pop(&w->notify_queue, &job)) {
         int rc;
+        struct timespec ts0;
+        clock_gettime(CLOCK_REALTIME, &ts0);
+        double start = (double)ts0.tv_sec + ts0.tv_nsec / 1e9;
+        size_t len = strlen(job.photo);
+        int is_video = len > 4 && strcmp(job.photo + len - 4, ".mp4") == 0;
         if (job.photo[0] && access(job.photo, R_OK) == 0)
-            rc = telegram_client_send_photo(w->telegram, job.photo, job.text);
+            rc = is_video ? telegram_client_send_video(w->telegram, job.photo, job.text)
+                          : telegram_client_send_photo(w->telegram, job.photo, job.text);
         else
             rc = telegram_client_send_text(w->telegram, job.text);
+        perf_sent(&job, rc == 0, is_video, start);
         /* Bluetooth delivery to the phone can be added here. */
         if (rc == 0)
-            printf("[텔레그램] 전송 완료%s\n", job.photo[0] ? " (사진 포함)" : "");
+            printf("[텔레그램] 전송 완료%s\n", !job.photo[0] ? "" : is_video ? " (영상)" : " (사진 포함)");
         else
             printf("[텔레그램] 전송 실패 (인터넷 연결 확인)\n");
         fflush(stdout);

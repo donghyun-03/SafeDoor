@@ -979,9 +979,25 @@ int telegram_client_send_text(TelegramClient *client, const char *text)
     return send_text(client, text);
 }
 
-/* sendPhoto (multipart). Same 1.1 s gap / send_mutex as text messages. */
+/* sendPhoto / sendVideo (multipart). Same 1.1 s gap / send_mutex as text messages. */
+static int send_media(TelegramClient *client, const char *method, const char *field,
+                      long timeout_ms, const char *photo_path, const char *caption);
+
 int telegram_client_send_photo(TelegramClient *client, const char *photo_path,
                                const char *caption)
+{
+    return send_media(client, "sendPhoto", "photo", 30000L, photo_path, caption);
+}
+
+/* Danger clips (MP4, H.264): Telegram plays them inline. Bigger upload -> longer timeout. */
+int telegram_client_send_video(TelegramClient *client, const char *video_path,
+                               const char *caption)
+{
+    return send_media(client, "sendVideo", "video", 90000L, video_path, caption);
+}
+
+static int send_media(TelegramClient *client, const char *method, const char *field,
+                      long timeout_ms, const char *photo_path, const char *caption)
 {
     char url[TELEGRAM_API_BASE_MAX + TELEGRAM_TOKEN_MAX + 64];
     struct ResponseBuffer response = {0};
@@ -994,7 +1010,7 @@ int telegram_client_send_photo(TelegramClient *client, const char *photo_path,
 
     if (!client || !client->enabled || !photo_path || !photo_path[0])
         return 0;
-    if (build_api_url(client, "sendPhoto", NULL, url, sizeof(url)) < 0)
+    if (build_api_url(client, method, NULL, url, sizeof(url)) < 0)
         return -1;
 
     pthread_mutex_lock(&client->send_mutex);
@@ -1017,12 +1033,12 @@ int telegram_client_send_photo(TelegramClient *client, const char *photo_path,
             curl_mime_data(part, caption, CURL_ZERO_TERMINATED); /* Telegram limit 1024 chars */
         }
         part = curl_mime_addpart(mime);
-        curl_mime_name(part, "photo");
+        curl_mime_name(part, field);
         if (curl_mime_filedata(part, photo_path) == CURLE_OK) {
             curl_easy_setopt(curl, CURLOPT_URL, url);
             curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
             curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, TELEGRAM_CONNECT_TIMEOUT_MS);
-            curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 30000L);
+            curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
             curl_easy_setopt(curl, CURLOPT_MIMEPOST, mime);
             curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, response_write_callback);
             curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
@@ -1036,10 +1052,10 @@ int telegram_client_send_photo(TelegramClient *client, const char *photo_path,
             if (root)
                 json_object_put(root);
             if (result != 0)
-                fprintf(stderr, "[TELEGRAM] sendPhoto failed (%s, HTTP %ld)\n",
-                        curl_easy_strerror(rc), http_status);
+                fprintf(stderr, "[TELEGRAM] %s failed (%s, HTTP %ld)\n",
+                        method, curl_easy_strerror(rc), http_status);
         } else {
-            fprintf(stderr, "[TELEGRAM] Cannot read photo %s\n", photo_path);
+            fprintf(stderr, "[TELEGRAM] Cannot read file %s\n", photo_path);
         }
         curl_mime_free(mime);
         curl_easy_cleanup(curl);
