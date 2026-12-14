@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "sensor.h"
 #include "config.h"
+#include "console.h"
 #include "ipc.h"
 
 #include <stdio.h>
@@ -27,6 +28,9 @@
 #define BASELINE_SAMPLES 100
 #define BASELINE_PERIOD_NS 10000000ULL
 #define ECHO_BUFFER_SIZE 16
+/* ADXL345 safety: a missing or flaky board must not stop the ultrasonic sensor or button. */
+#define ADXL_FAIL_LIMIT  5               /* consecutive read errors before the board is marked offline */
+#define ADXL_RETRY_NS    2000000000ULL   /* try to reconnect an offline board every 2 s */
 
 struct SensorSystem {
     int i2c_fd;
@@ -42,8 +46,16 @@ struct SensorSystem {
 
     uint64_t presence_candidate_since_ns;
     uint64_t last_valid_echo_ns;
+    uint64_t last_near_ns;        /* last reading within 1 m (grace for missed readings) */
     bool presence_active;
     double last_distance_cm;
+
+    bool handle_ok;               /* false: board offline, rotation detection paused */
+    bool door_ok;                 /* false: board offline, knock detection paused */
+    unsigned handle_fails;
+    unsigned door_fails;
+    uint64_t handle_retry_ns;
+    uint64_t door_retry_ns;
 
     double handle_gravity[3];
     double handle_reference[3];
@@ -94,10 +106,8 @@ static void emit_event(SensorEventCallback callback, void *user_data,
 
 static int i2c_select(int fd, uint8_t address)
 {
-    if (ioctl(fd, I2C_SLAVE, address) < 0) {
-        perror("I2C_SLAVE");
+    if (ioctl(fd, I2C_SLAVE, address) < 0)
         return -1;
-    }
     return 0;
 }
 
@@ -106,14 +116,10 @@ static int i2c_read_register(int fd, uint8_t address,
 {
     if (i2c_select(fd, address) < 0)
         return -1;
-    if (write(fd, &reg, 1) != 1) {
-        perror("I2C register address write");
+    if (write(fd, &reg, 1) != 1)
         return -1;
-    }
-    if (read(fd, value, 1) != 1) {
-        perror("I2C register read");
+    if (read(fd, value, 1) != 1)
         return -1;
-    }
     return 0;
 }
 
@@ -123,10 +129,8 @@ static int i2c_write_register(int fd, uint8_t address,
     uint8_t data[2] = {reg, value};
     if (i2c_select(fd, address) < 0)
         return -1;
-    if (write(fd, data, sizeof(data)) != (ssize_t)sizeof(data)) {
-        perror("I2C register write");
+    if (write(fd, data, sizeof(data)) != (ssize_t)sizeof(data))
         return -1;
-    }
     return 0;
 }
 
@@ -149,7 +153,7 @@ static int adxl_init(int fd, uint8_t address, const char *name)
         return -1;
     if (i2c_write_register(fd, address, REG_POWER_CTL, 0x08) < 0)
         return -1;
-    printf("[SENSOR] %s ADXL345 ready at 0x%02X (100 Hz)\n", name, address);
+    VLOG("[SENSOR] %s ADXL345 ready at 0x%02X (100 Hz)\n", name, address);
     return 0;
 }
 
@@ -162,14 +166,10 @@ static int adxl_read(int fd, uint8_t address,
 
     if (i2c_select(fd, address) < 0)
         return -1;
-    if (write(fd, &reg, 1) != 1) {
-        perror("ADXL345 data register select");
+    if (write(fd, &reg, 1) != 1)
         return -1;
-    }
-    if (read(fd, data, sizeof(data)) != (ssize_t)sizeof(data)) {
-        perror("ADXL345 data read");
+    if (read(fd, data, sizeof(data)) != (ssize_t)sizeof(data))
         return -1;
-    }
 
     raw[0] = (int16_t)((uint16_t)data[0] | ((uint16_t)data[1] << 8));
     raw[1] = (int16_t)((uint16_t)data[2] | ((uint16_t)data[3] << 8));
@@ -305,37 +305,41 @@ static void presence_set(SensorSystem *s, bool active,
 
     s->presence_active = active;
     if (active) {
-        /* Start the handle-angle reference when the 5-second presence condition is met. */
+        /* 감시 모드 시작: handle-angle reference, ultrasonic stops (no new triggers). */
         memcpy(s->handle_reference, s->handle_gravity,
                sizeof(s->handle_reference));
         s->rotation_latched = false;
         s->knock_active = false;
         s->knock_quiet_since_ns = 0;
         snprintf(detail, sizeof(detail),
-                 "Person remained within %.1f cm for at least 5 seconds; motion analysis enabled",
-                 distance_cm);
-        printf("[초음파] 접근 확정 (%.1f cm, 5초 유지) -> 카메라 켬\n", distance_cm);
+                 "Person remained within %.1f cm for at least %.0f seconds; ultrasonic off, motion/button/camera on",
+                 distance_cm, ULTRASONIC_DWELL_NS / 1e9);
+        printf("\n[감시 시작] %.1f cm에서 %.0f초 유지 -> 초음파 끔 / 문고리·두드림·버튼·카메라 켬\n",
+               distance_cm, ULTRASONIC_DWELL_NS / 1e9);
         fflush(stdout);
         emit_event(callback, user_data, EVENT_PRESENCE_ON,
-                   SOURCE_ULTRASONIC, distance_cm, 5.0, 0.0, detail);
+                   SOURCE_ULTRASONIC, distance_cm, ULTRASONIC_DWELL_NS / 1e9, 0.0, detail);
     } else {
         s->presence_candidate_since_ns = 0;
         s->rotation_latched = false;
         s->knock_active = false;
         s->knock_quiet_since_ns = 0;
+        s->last_near_ns = 0;
+        s->last_valid_echo_ns = 0;
+        s->echo_waiting = false;
+        s->echo_rise_ns = 0;
+        s->next_ultrasonic_trigger_ns = monotonic_now_ns();   /* ultrasonic back on */
         snprintf(detail, sizeof(detail),
-                 "Person left detection area; motion analysis disabled");
-        if (distance_cm > 0.0)
-            printf("[초음파] 이탈 (%.1f cm) -> 접근 해제\n", distance_cm);
-        else
-            printf("[초음파] 이탈 (반사 신호 없음) -> 접근 해제\n");
+                 "Visit ended; motion/button/camera off, ultrasonic on");
+        (void)distance_cm;
+        printf("[대기] 문고리·두드림·버튼·카메라 끔 / 초음파 다시 켬\n\n");
         fflush(stdout);
         emit_event(callback, user_data, EVENT_PRESENCE_OFF,
                    SOURCE_ULTRASONIC, distance_cm, 0.0, 0.0, detail);
     }
 }
 
-/* Console only: shows the ultrasonic state while waiting for the 5-second dwell. */
+/* Console only: shows the ultrasonic state while waiting for the 3-second dwell. */
 static int ultrasonic_progress_sec = -1;
 
 static void ultrasonic_candidate_reset(SensorSystem *s, double distance_cm, uint64_t now_ns)
@@ -373,9 +377,12 @@ static void handle_distance(SensorSystem *s, double distance_cm,
     }
     s->last_valid_echo_ns = event_time_ns;
     s->last_distance_cm = distance_cm;
+    if (s->presence_active)
+        return;   /* 감시 모드: ultrasonic is off (late echo) */
 
     if (distance_cm >= ULTRASONIC_MIN_CM &&
         distance_cm <= ULTRASONIC_NEAR_CM) {
+        s->last_near_ns = event_time_ns;
         if (s->presence_candidate_since_ns == 0) {
             s->presence_candidate_since_ns = event_time_ns;
             if (!s->presence_active) {
@@ -400,12 +407,9 @@ static void handle_distance(SensorSystem *s, double distance_cm,
             event_time_ns - s->presence_candidate_since_ns >= ULTRASONIC_DWELL_NS) {
             presence_set(s, true, distance_cm, callback, user_data);
         }
-    } else if (distance_cm > ULTRASONIC_CLEAR_CM) {
-        ultrasonic_candidate_reset(s, distance_cm, event_time_ns);
-        if (s->presence_active)
-            presence_set(s, false, distance_cm, callback, user_data);
     }
-    /* Between 100 and 110 cm, retain the prior state (hysteresis). */
+    /* Farther than 1 m: the count is reset only after ULTRASONIC_GRACE_NS without a
+     * near reading (checked in sensor_system_poll), so one missed reading does not restart it. */
 }
 
 static void process_echo_events(SensorSystem *s,
@@ -521,6 +525,10 @@ static void update_rotation_detector(SensorSystem *s,
         return;
     }
 
+    double g = vector_norm(accel);
+    if (g < ROTATION_VALID_MIN_G || g > ROTATION_VALID_MAX_G)
+        return;   /* bad read or shock: does not move the handle angle */
+
     for (int axis = 0; axis < 3; axis++) {
         s->handle_gravity[axis] += ROTATION_FILTER_ALPHA *
             (accel[axis] - s->handle_gravity[axis]);
@@ -542,7 +550,7 @@ static void update_rotation_detector(SensorSystem *s,
         emit_event(callback, user_data, EVENT_HANDLE_ROTATION,
                    SOURCE_HANDLE_ADXL345, angle,
                    ROTATION_THRESHOLD_DEG, 0.0, detail);
-        printf("[ROTATION] Handle tilt change: %.1f degrees\n", angle);
+        printf("[문고리] 회전 감지 (%.1f도, 기준 %.0f도)\n", angle, ROTATION_THRESHOLD_DEG);
         s->rotation_latched = true;
         s->last_rotation_ns = now_ns;
     }
@@ -576,9 +584,8 @@ static void finish_knock(SensorSystem *s,
 
     emit_event(callback, user_data, code, SOURCE_DOOR_ADXL345,
                s->knock_peak_g, duration_ms, gap_ms, detail);
-    printf("[KNOCK] peak %.3f g, duration %.1f ms, gap %.1f ms%s\n",
-           s->knock_peak_g, duration_ms, gap_ms,
-           code == EVENT_STRONG_KNOCK ? " (STRONG)" : "");
+    printf("[두드림] 감지%s (세기 %.2f g)\n", code == EVENT_STRONG_KNOCK ? " - 강하게" : "", s->knock_peak_g);
+    VLOG("         duration %.1f ms, gap %.1f ms\n", duration_ms, gap_ms);
 
     s->last_knock_start_ns = s->knock_start_ns;
     s->last_knock_end_ns = end_ns;
@@ -671,49 +678,103 @@ int sensor_system_init(SensorSystem **out_system)
         goto fail;
     }
 
-    if (adxl_init(s->i2c_fd, ADXL_HANDLE_ADDR, "Handle") < 0 ||
-        adxl_init(s->i2c_fd, ADXL_DOOR_ADDR, "Door/knock") < 0)
-        goto fail;
+    s->handle_ok = adxl_init(s->i2c_fd, ADXL_HANDLE_ADDR, "Handle") == 0;
+    s->door_ok = adxl_init(s->i2c_fd, ADXL_DOOR_ADDR, "Door/knock") == 0;
+    if (!s->handle_ok)
+        printf("[센서 오류] 문고리 센서(0x%02X) 응답 없음 -> 문고리 감지 꺼짐, 2초마다 재연결 시도\n",
+               ADXL_HANDLE_ADDR);
+    if (!s->door_ok)
+        printf("[센서 오류] 두드림 센서(0x%02X) 응답 없음 -> 두드림 감지 꺼짐, 2초마다 재연결 시도\n",
+               ADXL_DOOR_ADDR);
 
     if (gpio_init(s) < 0)
         goto fail;
 
-    printf("[SENSOR] Keep both ADXL345 boards still for 1 second; calibrating initial gravity direction...\n");
-    for (int i = 0; i < BASELINE_SAMPLES; i++) {
+    VLOG("[SENSOR] Keep both ADXL345 boards still for 1 second; calibrating initial gravity direction...\n");
+    int handle_count = 0, knock_count = 0;
+    for (int i = 0; i < BASELINE_SAMPLES && (s->handle_ok || s->door_ok); i++) {
         double a[3], b[3];
-        if (adxl_read(s->i2c_fd, ADXL_HANDLE_ADDR, a) < 0 ||
-            adxl_read(s->i2c_fd, ADXL_DOOR_ADDR, b) < 0)
-            goto fail;
-        for (int axis = 0; axis < 3; axis++) {
-            handle_sum[axis] += a[axis];
-            knock_sum[axis] += b[axis];
+        if (s->handle_ok && adxl_read(s->i2c_fd, ADXL_HANDLE_ADDR, a) == 0) {
+            for (int axis = 0; axis < 3; axis++)
+                handle_sum[axis] += a[axis];
+            handle_count++;
+        }
+        if (s->door_ok && adxl_read(s->i2c_fd, ADXL_DOOR_ADDR, b) == 0) {
+            for (int axis = 0; axis < 3; axis++)
+                knock_sum[axis] += b[axis];
+            knock_count++;
         }
         count++;
         sleep_for_ns(BASELINE_PERIOD_NS);
     }
 
-    if (count == 0)
-        goto fail;
-
+    /* A board with no good samples is treated as offline; the poll loop reconnects it. */
+    if (s->handle_ok && handle_count == 0)
+        s->handle_ok = false;
+    if (s->door_ok && knock_count == 0)
+        s->door_ok = false;
     for (int axis = 0; axis < 3; axis++) {
-        s->handle_gravity[axis] = handle_sum[axis] / count;
-        s->handle_reference[axis] = s->handle_gravity[axis];
-        s->knock_gravity[axis] = knock_sum[axis] / count;
+        if (handle_count) {
+            s->handle_gravity[axis] = handle_sum[axis] / handle_count;
+            s->handle_reference[axis] = s->handle_gravity[axis];
+        }
+        if (knock_count)
+            s->knock_gravity[axis] = knock_sum[axis] / knock_count;
     }
-    s->handle_filter_ready = true;
-    s->knock_filter_ready = true;
+    s->handle_filter_ready = handle_count > 0;
+    s->knock_filter_ready = knock_count > 0;
+    s->handle_retry_ns = s->door_retry_ns = monotonic_now_ns() + ADXL_RETRY_NS;
     s->next_ultrasonic_trigger_ns = monotonic_now_ns();
 
-    printf("[SENSOR] Initial calibration complete.\n");
-    printf("[SENSOR] HC-SR04: TRIG=GPIO%d, ECHO=GPIO%d\n",
+    VLOG("[SENSOR] Initial calibration complete.\n");
+    VLOG("[SENSOR] HC-SR04: TRIG=GPIO%d, ECHO=GPIO%d\n",
            GPIO_HCSR04_TRIG, GPIO_HCSR04_ECHO);
-    printf("[SENSOR] ADXL data are read continuously; motion decisions activate after 1m/5s presence.\n");
+    printf("[센서] 문고리 %s / 두드림 %s / 초음파 OK / 버튼 OK\n",
+           s->handle_ok ? "OK" : "꺼짐", s->door_ok ? "OK" : "꺼짐");
+    printf("[대기] 초음파만 켜짐 (%.0fcm 안에 %.0f초 있으면 감시 시작)\n", ULTRASONIC_NEAR_CM, ULTRASONIC_DWELL_NS / 1e9);
     *out_system = s;
     return 0;
 
 fail:
     sensor_system_close(s);
     return -1;
+}
+
+/* Reads one ADXL345. A few failed reads in a row mark the board offline (its detector
+ * pauses); an offline board is re-initialised every ADXL_RETRY_NS. Returns true on a good sample. */
+static bool adxl_service(SensorSystem *s, uint8_t address, const char *name,
+                         bool *ok, unsigned *fails, uint64_t *retry_ns,
+                         uint64_t now_ns, double accel[3])
+{
+    if (!*ok) {
+        if (now_ns < *retry_ns)
+            return false;
+        *retry_ns = now_ns + ADXL_RETRY_NS;
+        uint8_t id = 0;
+        if (i2c_read_register(s->i2c_fd, address, REG_DEVID, &id) < 0 || id != 0xE5 ||
+            adxl_init(s->i2c_fd, address, name) < 0)
+            return false;
+        *ok = true;
+        *fails = 0;
+        if (address == ADXL_HANDLE_ADDR)
+            s->handle_filter_ready = false;   /* take a fresh reference from the next sample */
+        else
+            s->knock_filter_ready = false;
+        printf("[센서 복구] %s 센서(0x%02X) 다시 연결됨 -> 감지 재개\n", name, address);
+        fflush(stdout);
+    }
+    if (adxl_read(s->i2c_fd, address, accel) == 0) {
+        *fails = 0;
+        return true;
+    }
+    if (++*fails >= ADXL_FAIL_LIMIT) {
+        *ok = false;
+        *retry_ns = now_ns + ADXL_RETRY_NS;
+        printf("[센서 오류] %s 센서(0x%02X) 응답 없음 -> %s 감지 꺼짐, 2초마다 재연결 시도\n",
+               name, address, name);
+        fflush(stdout);
+    }
+    return false;
 }
 
 int sensor_system_poll(SensorSystem *s,
@@ -727,13 +788,27 @@ int sensor_system_poll(SensorSystem *s,
     if (!s)
         return -1;
 
-    if (adxl_read(s->i2c_fd, ADXL_HANDLE_ADDR, handle_accel) < 0 ||
-        adxl_read(s->i2c_fd, ADXL_DOOR_ADDR, door_accel) < 0)
-        return -1;
-
     now_ns = monotonic_now_ns();
     if (now_ns == 0)
         return -1;
+
+    /* ADXL345 errors are handled per board: the ultrasonic sensor keeps running. */
+    bool handle_read = adxl_service(s, ADXL_HANDLE_ADDR, "문고리", &s->handle_ok,
+                                    &s->handle_fails, &s->handle_retry_ns, now_ns, handle_accel);
+    bool door_read = adxl_service(s, ADXL_DOOR_ADDR, "두드림", &s->door_ok,
+                                  &s->door_fails, &s->door_retry_ns, now_ns, door_accel);
+    if (handle_read && !s->handle_filter_ready) {     /* (re)connected: new reference */
+        memcpy(s->handle_gravity, handle_accel, sizeof(s->handle_gravity));
+        memcpy(s->handle_reference, handle_accel, sizeof(s->handle_reference));
+        s->handle_filter_ready = true;
+        s->rotation_latched = false;
+    }
+    if (door_read && !s->knock_filter_ready) {
+        memcpy(s->knock_gravity, door_accel, sizeof(s->knock_gravity));
+        s->knock_filter_ready = true;
+        s->knock_active = false;
+        s->knock_quiet_since_ns = 0;
+    }
 
     process_echo_events(s, callback, user_data);
 
@@ -746,19 +821,36 @@ int sensor_system_poll(SensorSystem *s,
         s->echo_rise_ns = 0;
     }
 
-    if (s->last_valid_echo_ns != 0 &&
-        now_ns - s->last_valid_echo_ns >= ULTRASONIC_NO_ECHO_CLEAR_NS) {
+    /* 대기 모드: no near reading (missed or far) for more than 1 s -> restart the 3-s count. */
+    if (!s->presence_active && s->presence_candidate_since_ns != 0 &&
+        s->last_near_ns != 0 && now_ns > s->last_near_ns &&
+        now_ns - s->last_near_ns > ULTRASONIC_GRACE_NS)
         ultrasonic_candidate_reset(s, 0.0, now_ns);
-        if (s->presence_active)
-            presence_set(s, false, 0.0, callback, user_data);
-    }
 
-    trigger_ultrasonic(s, now_ns);
+    if (!s->presence_active)
+        trigger_ultrasonic(s, now_ns);   /* 감시 모드에서는 초음파 끔 */
 
-    update_rotation_detector(s, handle_accel, callback, user_data, now_ns);
-    update_knock_detector(s, door_accel, callback, user_data, now_ns);
+    if (handle_read)
+        update_rotation_detector(s, handle_accel, callback, user_data, now_ns);
+    if (door_read)
+        update_knock_detector(s, door_accel, callback, user_data, now_ns);
 
     return 0;
+}
+
+int sensor_system_presence_active(const SensorSystem *s)
+{
+    return s && s->presence_active;
+}
+
+void sensor_system_end_presence(SensorSystem *s, const char *reason,
+                                SensorEventCallback callback, void *user_data)
+{
+    if (!s || !s->presence_active)
+        return;
+    printf("\n[감시 종료] %s\n", reason ? reason : "");
+    fflush(stdout);
+    presence_set(s, false, 0.0, callback, user_data);
 }
 
 void sensor_system_close(SensorSystem *s)

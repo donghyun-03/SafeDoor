@@ -76,6 +76,9 @@ KNOWN_CONFIRM_S = 3.0     # 미확인 -> 등록자로 바꿀 때 전원 확인�
 NOTICE_DIR = os.path.join(sv.BASE_DIR, "notice")   # 등록자 + 위험물 안내 사진 (보관)
 ALERT_PORT = 5006         # SafeDoor_project P4로 경고/안내 전달 (UDP, 텔레그램 + 스피커)
 ALERT_SPEECH = "경고합니다. 지금 녹화 중이며, 집주인에게 알림을 보냈습니다."   # 경보 때 스피커 문장
+NO_PERSON_END_S = 10.0    # 감시 모드: 카메라에 사람이 이 시간 동안 안 보이면 방문 종료 (등록자·미확인·처음부터 없음 모두)
+SENSOR_CONTROL_PORT = 5007  # SafeDoor_project P2: 방문 종료를 알리면 센서 끄고 초음파 다시 켬
+VERBOSE = os.environ.get("SAFEDOOR_VERBOSE", "0") not in ("", "0")   # 개발용 로그
 CAMERA_OFF_S = 3.0        # 대기 상태가 이 시간 이어지면 카메라 끔 (판단할 때만 켬)
 
 
@@ -213,6 +216,18 @@ def counts_text(c, plus=False):
                       for k in EV_LABEL if c[k])
 
 
+_ctl_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+
+def sensor_visit(active):
+    """P2에 감시 모드 상태 전달: 1 = 판단 중 (1초마다), 0 = 방문 종료 -> 초음파 다시 켬."""
+    try:
+        _ctl_sock.sendto(json.dumps({"type": "visit", "value": 1 if active else 0}).encode(),
+                         ("127.0.0.1", SENSOR_CONTROL_PORT))
+    except OSError:
+        pass
+
+
 # ───────────── 판단 로직 (SafedoorVision.SafeDoor 확장) ─────────────
 class SafeDoorCam(sv.SafeDoor):
     """방문 1회 = 접근 감지 ~ 떠남. 메시지는 방문당 세 종류뿐:
@@ -244,6 +259,8 @@ class SafeDoorCam(sv.SafeDoor):
         self.ev_window = Counter()    # 마지막 알림 이후 새로 생긴 센서 이벤트
         self.cam_start = None         # 이번 방문 첫 프레임 시각 (카메라 켜진 직후 오탐 무시용)
         self.next_tick = 0.0          # 추가 알림 시각 (5초 간격 고정)
+        self.unknown_noticed = False  # 👤 미확인 인물 감지 알림 보냄 (방문당 1번)
+        self.unknown_msgs = 0         # 이번 방문에 보낸 미확인 관련 알림 수 (👤 🚨 🔔 ℹ️)
 
     # 센서 이벤트 ----------------------------------------
     def on_event(self, ev, now):
@@ -264,7 +281,6 @@ class SafeDoorCam(sv.SafeDoor):
             was_near = self.dist <= sv.APPROACH_DIST_M
             self.dist = 0.0 if near else 9.9
             if near and not was_near and self.state == State.IDLE:
-                print("[초음파] 접근 확인")
                 self.enter_approach(now)
             return
         super().on_event(ev, now)
@@ -337,9 +353,17 @@ class SafeDoorCam(sv.SafeDoor):
             return 0
         return sum(1 for f in os.listdir(self.visit_dir) if f.endswith(".jpg"))
 
+    def quiet(self):
+        """등록자가 이번 방문에 확인됐으면 미확인 관련 알림(👤 🚨 🔔 ℹ️)은 방문당 1번만.
+        (얼굴이 가려져 등록자가 미확인으로 바뀌어도 알림이 계속 오지 않게)"""
+        return bool(self.known) and self.unknown_msgs >= 1
+
     def collect_reasons(self, now):
         # 위험물은 경보로 올린 것만 (등록자 + 위험물은 떠날 때 요약에만)
         r = super().collect_reasons(now)
+        # 두드림: 1회만 있어도 경고 (기본 규칙은 10초 안에 3회)
+        if self.state in (State.WATCH, State.ALERT) and self.ev_total["knock"]:
+            r["knock"] = f"두드림 {self.ev_total['knock']}회"
         for k in list(r):
             if k.startswith("danger_") and k[7:] not in self.danger_alarm:
                 del r[k]
@@ -369,7 +393,11 @@ class SafeDoorCam(sv.SafeDoor):
         lines += [f"  • {EV_LABEL[k]} {self.ev_total[k]}회" for k in EV_LABEL if self.ev_total[k]]
         if "loiter" in reasons:
             lines.append(f"  • {reasons['loiter']}")
-        notify("\n".join(lines), path, kind="alert", speech=ALERT_SPEECH)
+        if self.quiet():
+            print("[알림] 등록자 포함 방문 -> 🚨 경고 생략 (미확인 알림은 1번만)")
+        else:
+            notify("\n".join(lines), path, kind="alert", speech=ALERT_SPEECH)
+            self.unknown_msgs += 1
         self.alerted = True
         self.sent |= set(reasons)
         self.ev_window.clear()
@@ -391,7 +419,11 @@ class SafeDoorCam(sv.SafeDoor):
         total = counts_text(self.ev_total)
         if total:
             lines.append(f"📊 누적: {total}")
-        notify("\n".join(lines), path, kind="alert")
+        if self.quiet():
+            print("[알림] 등록자 포함 방문 -> 🔔 추가 알림 생략")
+        else:
+            notify("\n".join(lines), path, kind="alert")
+            self.unknown_msgs += 1
         self.sent |= set(reasons)
         self.ev_window.clear()
         self.last_alert = now
@@ -410,7 +442,7 @@ class SafeDoorCam(sv.SafeDoor):
         """👋 등록자 방문 기록: 떠날 때 한 번에. 경고도 없었고 아무 일도 없었으면 생략."""
         dangers = sorted(self.danger_seen)
         if not self.ev_total and not dangers and not self.alerted:
-            print("[상태] 등록자 떠남 (특이사항 없음) -> 대기")
+            print("[카메라] 등록자 떠남 (특이사항 없음, 알림 생략)")
             return
         lines = [f"👋 {', '.join(sorted(self.known))}님 방문 기록",
                  self.crowd_text(final=True), self.span_text(now)]
@@ -440,9 +472,14 @@ class SafeDoorCam(sv.SafeDoor):
         names = ", ".join(sorted(self.known))
         if self.alerted:
             self.downgraded = True
-            notify(f"ℹ️ 확인 결과 등록자 {names}님이었습니다\n{self.crowd_text()}\n"
-                   "이후 활동은 떠날 때 한 번에 보내드릴게요.")
-            self.greeted |= set(self.known)
+            if self.quiet():
+                # 미확인 알림을 이미 1번 보냄: ℹ️ 정정 대신 아래 🏠 도착 알림으로 알려줌
+                print(f"[알림] 등록자 {names} 확인 -> ℹ️ 정정 알림 생략")
+            else:
+                notify(f"ℹ️ 확인 결과 등록자 {names}님이었습니다\n{self.crowd_text()}\n"
+                       "이후 활동은 떠날 때 한 번에 보내드릴게요.")
+                self.unknown_msgs += 1
+                self.greeted |= set(self.known)
         elif self.state == State.WATCH:
             self.drop_tmp_photos()        # 경고 전이면 감시 사진은 필요 없음
         self.mode = "known"
@@ -460,7 +497,14 @@ class SafeDoorCam(sv.SafeDoor):
             self.next_tick = max(self.next_tick, now)
         else:
             self.state = State.WATCH
-        print(f"[판정] 미확인 인물 포함 ({self.crowd_text()}) -> 감시, 사진 저장")
+        print(f"[판정] 미확인 인물 ({self.crowd_text()}) -> 사진 저장 시작")
+        # 👤 보이자마자 1번 (등록자 도착 알림처럼). 등록자가 이미 확인된 방문이면 이것도 1번 규칙을 따름
+        if not self.unknown_noticed:
+            self.unknown_noticed = True
+            if not self.quiet():
+                notify(f"👤 미확인 인물 감지\n{self.crowd_text()}\n"
+                       f"⏱ {fmt_clock(self.approach_at or now)}")
+                self.unknown_msgs += 1
 
     # 매 프레임 ------------------------------------------
     def step_vision(self, now, frame, dets, annotate, faces=()):
@@ -503,8 +547,8 @@ class SafeDoorCam(sv.SafeDoor):
                     self.person_at = now
                 if self.unknown_recent(now) or now - self.person_at >= FACE_TRY_S:
                     self.to_unknown(now)
-            elif self.mode is None and now - self.approach_at > sv.NO_PERSON_GIVEUP_S:
-                print("[상태] 사람 미확인 -> 대기")
+            elif self.mode is None and now - max(self.approach_at or now, self.last_seen or 0) >= NO_PERSON_END_S:
+                print(f"[카메라] 사람이 {NO_PERSON_END_S:.0f}초 동안 안 보임 (처음부터 없음)")
                 self.send_no_person(now)
                 self.finish(keep=False)
                 return
@@ -537,19 +581,29 @@ class SafeDoorCam(sv.SafeDoor):
                     self.next_tick += UPDATE_EVERY_S
 
         # 떠남 ----------------------------------------------------------
-        gone = self.last_seen is None or now - self.last_seen >= sv.LEAVE_S
+        # 감시 모드에서는 초음파가 꺼져 있으므로 카메라만 봄: 사람이 NO_PERSON_END_S 동안 안 보이면 끝
+        gone = now - (self.last_seen or self.approach_at or now) >= NO_PERSON_END_S
         if self.mode == "known" and gone:
             self.send_leave_known(now)
             self.finish(keep=False)
             return
-        far = self.always_near or not self.near()
-        if self.mode == "unknown" and far and gone:
-            if self.alerted:
+        if self.mode == "unknown" and gone:
+            if self.known:
+                # 등록자가 있던 방문: 🚨/✅ 대신 👋 방문 기록 1번 (센서 횟수 포함)
+                self.send_leave_known(now)
+                self.finish(keep=self.alerted)
+            elif self.alerted:
                 self.send_leave_unknown(now)
                 self.finish(keep=True)
             else:
-                print("[상태] 경고 없이 떠남 -> 임시 사진 삭제, 대기")
+                print("[카메라] 미확인 인물 떠남 (아무것도 안 함) -> 임시 사진 삭제")
+                notify("\n".join(["🚶 미확인 인물이 아무것도 하지 않고 떠났습니다",
+                                  self.crowd_text(final=True), self.span_text(now)]))
                 self.finish(keep=False)
+
+    def finish(self, keep):
+        super().finish(keep)
+        sensor_visit(False)       # P2: 가속도·버튼 끄고 초음파 다시 켬
 
     def save_to(self, folder, img, now):
         folder = os.path.join(folder, time.strftime("%Y%m%d", time.localtime(now)))
@@ -590,17 +644,20 @@ def main():
     model_dir = find_dir(args.model) or args.model
     danger_dir = None if args.danger_model.lower() == "none" else find_dir(args.danger_model)
     if args.danger_model.lower() != "none" and danger_dir is None:
-        print("[YOLO] 위험물 모델 없음:", args.danger_model, "-> 기본 모델만 사용")
+        print("[카메라] 위험물 모델 없음 -> 기본 모델만 사용:", args.danger_model)
     det = CamDetector(model_dir, danger_dir)
-    print("[YOLO] 기본 모델:", model_dir)
+    if VERBOSE:
+        print("[YOLO] 기본 모델:", model_dir)
     if danger_dir:
-        print("[YOLO] 위험물 모델:", danger_dir, "->", ", ".join(sorted(det.danger_names)),
-              f"(기준 {DANGER_MODEL_CONF})")
+        if VERBOSE:
+            print("[YOLO] 위험물 모델:", danger_dir, "->", ", ".join(sorted(det.danger_names)),
+                  f"(기준 {DANGER_MODEL_CONF})")
     door = SafeDoorCam(args.always_near)
-    print("[시작] 상태:", door.state.value, "/ 카메라는 접근 감지 후 켜짐")
+    print("[카메라] 준비 완료 (감시 시작 때 켜짐)")
     live = LiveStream(notify)   # 텔레그램 /live -> 휴대폰 실시간 보기 (live_stream.py)
 
     cam, idle_since = None, time.time()
+    visit_beat = 0.0
     idle_view = None
     prev, last, fps = door.state, time.time(), 0.0
     try:
@@ -616,8 +673,12 @@ def main():
 
             if door.state == State.IDLE:
                 door.step_idle(now)
+            elif now - visit_beat >= 1.0:
+                sensor_visit(True)    # P2: 판단 중 (카메라 살아 있음)
+                visit_beat = now
             if door.state != prev:
-                print("[상태]", prev.value, "->", door.state.value)
+                if VERBOSE:
+                    print("[상태]", prev.value, "->", door.state.value)
                 prev = door.state
 
             # 대기 중 실시간 보기: 판단 없이 카메라 화면만 휴대폰으로

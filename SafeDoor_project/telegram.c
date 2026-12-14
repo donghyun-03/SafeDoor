@@ -3,6 +3,7 @@
 #include "face_register.h"
 #include "phone_commands.h"
 #include "config.h"
+#include "console.h"
 
 #include <curl/curl.h>
 #include <json-c/json.h>
@@ -552,7 +553,7 @@ static void handle_photo(TelegramClient *client, json_object *message)
         send_text(client, reply);
         return;
     }
-    printf("[FACE] Photo saved for %s (%d total)\n", name, count);
+    printf("[얼굴 등록] %s 사진 저장 (%d장)\n", name, count);
     fflush(stdout);
     if (count >= 5)
         snprintf(reply, sizeof(reply), "%s 사진 저장 (%d장). 등록하려면: /register %s", name, count, name);
@@ -668,7 +669,7 @@ static void process_updates(TelegramClient *client, json_object *root)
 
         const char *text = json_object_get_string(text_object);
         if (text && text[0]) {
-            printf("\n[TELEGRAM IN] %s\n", text);
+            printf("[텔레그램 수신] %s\n", text);
             fflush(stdout);
             if (text[0] == '/')
                 handle_command(client, text);
@@ -680,7 +681,7 @@ static void *receiver_thread_main(void *argument)
 {
     TelegramClient *client = argument;
 
-    printf("[TELEGRAM] Incoming message receiver started (authorized chat only).\n");
+    VLOG("[TELEGRAM] Incoming message receiver started (authorized chat only).\n");
     fflush(stdout);
 
     while (!atomic_load(&client->stop_receiver)) {
@@ -698,7 +699,7 @@ static void *receiver_thread_main(void *argument)
         json_object_put(root);
     }
 
-    printf("[TELEGRAM] Incoming receiver stopped.\n");
+    VLOG("[TELEGRAM] Incoming receiver stopped.\n");
     fflush(stdout);
     return NULL;
 }
@@ -827,7 +828,7 @@ static void flush_batch(TelegramClient *client, int force)
 
     format_batch_message(&batch, message, sizeof(message));
     if (send_text(client, message) == 0)
-        printf("[TELEGRAM] Summary sent (%u events in 5s).\n", total);
+        VLOG("[TELEGRAM] Summary sent (%u events in 5s).\n", total);
     else
         fprintf(stderr, "[TELEGRAM] Summary send failed (%u events).\n", total);
     fflush(stdout);
@@ -914,7 +915,7 @@ int telegram_client_init(TelegramClient **out_client)
     } else {
         client->batch_started = 1;
     }
-    printf("[TELEGRAM] .env loaded; outbound notifications enabled.\n");
+    VLOG("[TELEGRAM] .env loaded; outbound notifications enabled.\n");
     *out_client = client;
     return 0;
 }

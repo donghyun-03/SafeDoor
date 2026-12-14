@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "alert_workers.h"
 #include "config.h"
+#include "console.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -108,7 +109,7 @@ static void *notify_thread_main(void *argument)
     AlertWorkers *w = argument;
     AlertJob job;
 
-    printf("[P4 NOTIFY] Thread A started (alert text + evidence photo -> phone)\n");
+    VLOG("[P4 NOTIFY] Thread A started (alert text + evidence photo -> phone)\n");
     fflush(stdout);
     while (queue_pop(&w->notify_queue, &job)) {
         int rc;
@@ -117,11 +118,13 @@ static void *notify_thread_main(void *argument)
         else
             rc = telegram_client_send_text(w->telegram, job.text);
         /* Bluetooth delivery to the phone can be added here. */
-        printf("[P4 NOTIFY] %s %s%s\n", rc == 0 ? "Sent" : "Send failed:",
-               job.kind, job.photo[0] ? " (+photo)" : "");
+        if (rc == 0)
+            printf("[텔레그램] 전송 완료%s\n", job.photo[0] ? " (사진 포함)" : "");
+        else
+            printf("[텔레그램] 전송 실패 (인터넷 연결 확인)\n");
         fflush(stdout);
     }
-    printf("[P4 NOTIFY] Thread A stopped\n");
+    VLOG("[P4 NOTIFY] Thread A stopped\n");
     return NULL;
 }
 
@@ -169,15 +172,15 @@ static void *speech_thread_main(void *argument)
     AlertWorkers *w = argument;
     AlertJob job;
 
-    printf("[P4 SPEECH] Thread B started (warning sentences -> speaker)\n");
+    VLOG("[P4 SPEECH] Thread B started (warning sentences -> speaker)\n");
     fflush(stdout);
     while (queue_pop(&w->speech_queue, &job)) {
-        printf("[P4 SPEECH] \"%s\"\n", job.speech);
+        printf("[스피커] \"%s\"\n", job.speech);
         fflush(stdout);
         if (speak(w, job.speech) < 0)
-            printf("[P4 SPEECH] (not played)\n");
+            printf("[스피커] 재생 실패 (블루투스 연결 확인)\n");
     }
-    printf("[P4 SPEECH] Thread B stopped\n");
+    VLOG("[P4 SPEECH] Thread B stopped\n");
     return NULL;
 }
 

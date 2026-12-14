@@ -20,10 +20,15 @@
 /* HC-SR04: ECHO MUST go through a resistor voltage divider before GPIO24. */
 #define ULTRASONIC_TRIGGER_INTERVAL_NS 70000000ULL /* >= 60 ms between triggers */
 #define ULTRASONIC_ECHO_TIMEOUT_NS     40000000ULL
-#define ULTRASONIC_NEAR_CM             100.0
-#define ULTRASONIC_CLEAR_CM            110.0 /* hysteresis to avoid boundary chatter */
-#define ULTRASONIC_DWELL_NS            5000000000ULL /* 5 seconds */
-#define ULTRASONIC_NO_ECHO_CLEAR_NS    600000000ULL
+#define ULTRASONIC_NEAR_CM             50.0 /* 접근 거리 (책상·바닥 반사로 80~90 cm가 잡혀서 100 -> 50) */
+#define ULTRASONIC_CLEAR_CM            60.0 /* hysteresis to avoid boundary chatter */
+#define ULTRASONIC_DWELL_NS            3000000000ULL /* 3 s within 1 m -> 감시 모드 (초음파 OFF, 나머지 ON) */
+#define ULTRASONIC_GRACE_NS            1000000000ULL /* missed/far readings up to 1 s keep the 3-s count */
+
+/* 감시 모드 종료: the camera (safedoor_camera.py) ends the visit after 10 s without a person
+ * and tells P2 over UDP. P2 then turns the sensors off and the ultrasonic sensor back on. */
+#define SENSOR_CONTROL_UDP_PORT        5007
+#define VISIT_HEARTBEAT_TIMEOUT_NS     20000000000ULL /* camera silent 20 s -> end anyway (Python crashed) */
 #define ULTRASONIC_MIN_CM              2.0
 #define ULTRASONIC_MAX_CM              400.0
 
@@ -46,8 +51,12 @@
 
 /* Handle rotation detector initial tuning values - NOT FINAL. */
 #define ROTATION_FILTER_ALPHA          0.05
-#define ROTATION_THRESHOLD_DEG         15.0
-#define ROTATION_REARM_DEG             7.0
+#define ROTATION_THRESHOLD_DEG         20.0 /* tilt change from the reference taken when 감시 starts */
+#define ROTATION_REARM_DEG             10.0 /* back under this -> the next turn can be counted */
+/* A still sensor reads ~1 g. Samples far from 1 g are bad reads (I2C corruption) or shocks
+ * and are not used for the handle angle. */
+#define ROTATION_VALID_MIN_G           0.80
+#define ROTATION_VALID_MAX_G           1.20
 #define ROTATION_COOLDOWN_NS           1000000000ULL /* 1 s */
 
 /* Event queue and log */

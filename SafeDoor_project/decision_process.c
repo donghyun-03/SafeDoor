@@ -2,6 +2,7 @@
 #include "processes.h"
 #include "ipc.h"
 #include "config.h"
+#include "console.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -48,7 +49,7 @@ void run_decision_process(int queue_id)
     signal(SIGINT, stop_decision);
     signal(SIGTERM, stop_decision);
 
-    printf("[P3 DECISION] Decision process started\n");
+    VLOG("[P3 DECISION] Decision process started\n");
     fflush(stdout);
 
     while (decision_running) {
@@ -75,7 +76,7 @@ void run_decision_process(int queue_id)
             repeat_reported = 0;
             forward_to_logger(queue_id, &event);
             forward_to_vision(queue_id, &event);
-            printf("[P3 DECISION] Presence condition met: motion analysis enabled, camera on\n");
+            VLOG("[P3 DECISION] Presence condition met: motion analysis enabled, camera on\n");
             break;
 
         case EVENT_PRESENCE_OFF:
@@ -85,11 +86,13 @@ void run_decision_process(int queue_id)
             repeat_reported = 0;
             forward_to_logger(queue_id, &event);
             forward_to_vision(queue_id, &event);
-            printf("[P3 DECISION] Presence ended: motion analysis disabled\n");
+            VLOG("[P3 DECISION] Visit ended: motion/button/camera off, ultrasonic on\n");
             break;
 
         case EVENT_BUTTON_PRESS:
-            /* Button is always monitored, even when no one is within 1m. */
+            /* Button works only in 감시 모드 (after the 3-s ultrasonic presence). */
+            if (!presence_active)
+                break;
             forward_to_logger(queue_id, &event);
             forward_to_vision(queue_id, &event);
             break;
@@ -139,6 +142,6 @@ void run_decision_process(int queue_id)
         }
     }
 
-    printf("[P3 DECISION] Stopped\n");
+    VLOG("[P3 DECISION] Stopped\n");
     fflush(stdout);
 }

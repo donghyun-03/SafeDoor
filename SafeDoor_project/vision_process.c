@@ -14,6 +14,7 @@
 #include "processes.h"
 #include "ipc.h"
 #include "config.h"
+#include "console.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -68,12 +69,20 @@ static pid_t start_python(void)
         return -1;
     }
     if (pid == 0) {
+        /* libcamera prints many INFO lines when the camera opens; show only errors
+         * (SAFEDOOR_VERBOSE=1 keeps them). */
+        if (!console_verbose())
+            setenv("LIBCAMERA_LOG_LEVELS", "*:ERROR", 0);
+        if (!console_verbose())
+            setenv("OPENCV_LOG_LEVEL", "ERROR", 0);   /* SFace "Targets are not supported" warnings */
+        /* OpenCV's Qt has only the xcb plugin; asking for it avoids the "wayland" warning. */
+        setenv("QT_QPA_PLATFORM", "xcb", 0);
         /* -u: unbuffered so Python logs appear in this terminal immediately */
         execl(python, python, "-u", script, headless, (char *)NULL);
         perror("[P1 VISION] exec python");
         _exit(127);
     }
-    printf("[P1 VISION] Started %s (PID %ld)%s\n", script, (long)pid,
+    VLOG("[P1 VISION] Started %s (PID %ld)%s\n", script, (long)pid,
            headless ? " headless (no DISPLAY)" : "");
     fflush(stdout);
     return pid;
@@ -188,6 +197,6 @@ void run_vision_process(int queue_id)
 
     stop_python(child);
     close(sock);
-    printf("[P1 VISION] Stopped\n");
+    VLOG("[P1 VISION] Stopped\n");
     fflush(stdout);
 }

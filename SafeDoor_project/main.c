@@ -1,15 +1,49 @@
 #define _POSIX_C_SOURCE 200809L
 #include "processes.h"
 #include "config.h"
+#include "console.h"
 
 #include <stdio.h>
 #include <errno.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 #include <signal.h>
 #include <unistd.h>
 #include <sys/msg.h>
 #include <sys/wait.h>
+
+/* Child watch: P3 (parent) reports at once when P1/P2/P4 exits unexpectedly. */
+static volatile pid_t g_children[3] = {-1, -1, -1};
+static volatile sig_atomic_t g_stopping = 0;
+static const char *const g_exit_msg[3] = {
+    "\n[MAIN] ⚠ P4 logger 프로세스가 종료됐습니다 (로그·텔레그램·스피커 중단). 터미널의 오류를 확인하고 다시 실행하세요.\n",
+    "\n[MAIN] ⚠ P1 vision 프로세스가 종료됐습니다 (카메라 판단 중단). 터미널의 오류를 확인하고 다시 실행하세요.\n",
+    "\n[MAIN] ⚠ P2 sensor 프로세스가 종료됐습니다 (초음파·버튼·가속도 감지 중단). 터미널의 [P2 SENSOR] 오류를 확인하고 다시 실행하세요.\n",
+};
+
+static void on_child_exit(int signo)
+{
+    int saved_errno = errno;
+    pid_t pid;
+    (void)signo;
+    while ((pid = waitpid(-1, NULL, WNOHANG)) > 0) {
+        for (int i = 0; i < 3; i++) {
+            if (g_children[i] == pid) {
+                g_children[i] = -1;
+                if (!g_stopping) {
+                    const char *m = g_exit_msg[i];
+                    size_t n = 0;
+                    while (m[n])
+                        n++;
+                    ssize_t w = write(STDERR_FILENO, m, n);   /* async-signal-safe */
+                    (void)w;
+                }
+            }
+        }
+    }
+    errno = saved_errno;
+}
 
 static pid_t start_child(void (*entry)(int), int queue_id, const char *name)
 {
@@ -21,15 +55,17 @@ static pid_t start_child(void (*entry)(int), int queue_id, const char *name)
     }
     if (pid == 0) {
         (void)name;
+        signal(SIGCHLD, SIG_DFL);   /* P1/P4 wait for their own children (Python, TTS) */
         entry(queue_id);
         _exit(0);
     }
-    printf("[MAIN] Started %s process (PID %ld)\n", name, (long)pid);
+    VLOG("[MAIN] Started %s process (PID %ld)\n", name, (long)pid);
     return pid;
 }
 
-static void stop_and_reap(pid_t *children, size_t count)
+static void stop_and_reap(volatile pid_t *children, size_t count)
 {
+    g_stopping = 1;
     for (size_t i = 0; i < count; i++) {
         if (children[i] > 0)
             kill(children[i], SIGTERM);
@@ -49,15 +85,23 @@ static void stop_and_reap(pid_t *children, size_t count)
 int main(void)
 {
     int queue_id;
-    pid_t children[3] = {-1, -1, -1};
+    volatile pid_t *children = g_children;
+    struct sigaction sa;
 
-    printf("\n============================================\n");
-    printf(" SafeDoor - Raspberry Pi 5 multi-process v1\n");
-    printf("============================================\n");
-    printf("P1 Vision: safedoor_camera.py (YOLO + face), camera on when someone is near\n");
-    printf("P2 Sensor: ADXL345 x2 + HC-SR04 + button\n");
-    printf("P3 Decision: this main process\n");
-    printf("P4 Logger + Telegram: sensor_log.txt / Telegram Bot API\n\n");
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_child_exit;
+    sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGCHLD, &sa, NULL);
+
+    printf("\n================ SafeDoor ================\n");
+    printf(" [대기]  초음파만 켜짐\n");
+    printf("   -> %.0fcm 안에 %.0f초 있으면\n", ULTRASONIC_NEAR_CM, ULTRASONIC_DWELL_NS / 1e9);
+    printf(" [감시]  초음파 끔 / 문고리·두드림·버튼·카메라 켬\n");
+    printf("   -> 카메라에 사람이 10초 안 보이면\n");
+    printf(" [대기]  로 돌아감\n");
+    printf(" 자세한 개발용 로그: SAFEDOOR_VERBOSE=1 ./safedoor\n");
+    printf("==========================================\n\n");
     fflush(stdout);
 
     queue_id = msgget(IPC_PRIVATE, IPC_CREAT | SYSV_QUEUE_PERMISSIONS);
@@ -81,19 +125,19 @@ int main(void)
     if (children[2] < 0)
         goto startup_fail;
 
-    printf("\n[MAIN] P3 decision process is running in main.c. Press Ctrl+C to stop.\n\n");
+    printf("[시작] 준비 중... (카메라·센서 초기화, 종료는 Ctrl+C)\n");
     fflush(stdout);
 
     /* P3 decision loop runs in the parent: total project processes = P1..P4. */
     run_decision_process(queue_id);
 
-    printf("\n[MAIN] Stopping child processes...\n");
+    printf("\n[종료] 정리 중...\n");
     stop_and_reap(children, 3);
 
     if (msgctl(queue_id, IPC_RMID, NULL) < 0)
         perror("Remove message queue");
 
-    printf("[MAIN] SafeDoor stopped. Log file: %s\n", LOG_FILE_PATH);
+    printf("[종료] SafeDoor 종료. 기록 파일: %s\n", LOG_FILE_PATH);
     return 0;
 
 startup_fail:

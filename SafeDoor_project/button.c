@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "button.h"
 #include "config.h"
+#include "console.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,7 +81,7 @@ int button_input_init(ButtonInput **out_button)
     button->candidate_pressed = button->stable_pressed;
     button->candidate_since_ns = 0;
 
-    printf("[BUTTON] GPIO%d ready; internal pull-up on (+ external 10k), debounce %llu ms.\n",
+    VLOG("[BUTTON] GPIO%d ready; internal pull-up on (+ external 10k), debounce %llu ms.\n",
            GPIO_BUTTON, (unsigned long long)(BUTTON_DEBOUNCE_NS / 1000000ULL));
     result = 0;
     *out_button = button;

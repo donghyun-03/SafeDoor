@@ -5,6 +5,7 @@
 #include "telegram.h"
 #include "alert_workers.h"
 #include "config.h"
+#include "console.h"
 
 #include <stdio.h>
 #include <signal.h>
@@ -79,7 +80,7 @@ static int drain_vision_alerts(int sock, AlertWorkers *workers)
         const char *text = json_text(root, "text");
         const char *photo = json_text(root, "photo");
         logger_write_vision(kind, text, photo);
-        printf("[P4 LOGGER] VISION %s: %s\n", kind, text);
+        VLOG("[P4 LOGGER] VISION %s: %s\n", kind, text);
         alert_workers_submit(workers, kind, text, photo, json_text(root, "speech"));
         json_object_put(root);
         handled++;
@@ -96,7 +97,7 @@ void run_logger_process(int queue_id)
     signal(SIGINT, stop_logger);
     signal(SIGTERM, stop_logger);
 
-    printf("[P4 LOGGER] Writing events to %s\n", LOG_FILE_PATH);
+    VLOG("[P4 LOGGER] Writing events to %s\n", LOG_FILE_PATH);
 
     if (telegram_client_init(&telegram) == 0 && telegram) {
         if (telegram_client_start_receiver(telegram) < 0)
@@ -137,6 +138,6 @@ void run_logger_process(int queue_id)
     if (telegram)
         telegram_client_shutdown(telegram);
 
-    printf("[P4 LOGGER] Stopped\n");
+    VLOG("[P4 LOGGER] Stopped\n");
     fflush(stdout);
 }
