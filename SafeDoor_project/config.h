@@ -20,12 +20,12 @@
 /* HC-SR04: ECHO MUST go through a resistor voltage divider before GPIO24. */
 #define ULTRASONIC_TRIGGER_INTERVAL_NS 70000000ULL /* >= 60 ms between triggers */
 #define ULTRASONIC_ECHO_TIMEOUT_NS     40000000ULL
-#define ULTRASONIC_NEAR_CM             50.0 /* 접근 거리 (책상·바닥 반사로 80~90 cm가 잡혀서 100 -> 50) */
+#define ULTRASONIC_NEAR_CM             50.0 /* (데모용 50cm, 원래 1m) 접근 거리. 책상 위 모형은 반사로 80~90 cm가 잡혀서 줄임 */
 #define ULTRASONIC_CLEAR_CM            60.0 /* hysteresis to avoid boundary chatter */
-#define ULTRASONIC_DWELL_NS            1500000000ULL /* 1.5 s within 50 cm -> 감시 모드 (초음파 OFF, 나머지 ON) */
+#define ULTRASONIC_DWELL_NS            1500000000ULL /* (데모용 1.5초, 원래 5초) 체류 시간 -> 감시 모드 (초음파 OFF, 나머지 ON) */
 #define ULTRASONIC_GRACE_NS            1000000000ULL /* missed/far readings up to 1 s keep the 1.5-s count */
 
-/* 감시 모드 종료: the camera (safedoor_camera.py) ends the visit after 10 s without a person
+/* 감시 모드 종료: the camera (safedoor_camera.py) ends the visit after 10 s (demo: 3 s) without a person
  * and tells P2 over UDP. P2 then turns the sensors off and the ultrasonic sensor back on. */
 #define SENSOR_CONTROL_UDP_PORT        5007
 #define VISIT_HEARTBEAT_TIMEOUT_NS     20000000000ULL /* camera silent 20 s -> end anyway (Python crashed) */
